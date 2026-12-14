@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, MeshConfig};
+use crate::endpoints;
 use crate::logging;
 use crate::signals;
 
@@ -245,12 +246,13 @@ impl OutputReader {
     }
 }
 
-fn start_output_readers(process_name: &str, child: &mut Child) -> Vec<OutputReader> {
+fn start_output_readers(process_name: &str, pid: u32, child: &mut Child) -> Vec<OutputReader> {
     let mut readers = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
         readers.push(spawn_output_reader(
             process_name.to_string(),
+            pid,
             "stdout",
             BufReader::new(stdout),
         ));
@@ -259,6 +261,7 @@ fn start_output_readers(process_name: &str, child: &mut Child) -> Vec<OutputRead
     if let Some(stderr) = child.stderr.take() {
         readers.push(spawn_output_reader(
             process_name.to_string(),
+            pid,
             "stderr",
             BufReader::new(stderr),
         ));
@@ -269,6 +272,7 @@ fn start_output_readers(process_name: &str, child: &mut Child) -> Vec<OutputRead
 
 fn spawn_output_reader<R>(
     process_name: String,
+    pid: u32,
     stream_name: &'static str,
     reader: BufReader<R>,
 ) -> OutputReader
@@ -277,7 +281,13 @@ where
 {
     let (completed_tx, completed) = mpsc::channel();
     let thread = thread::spawn(move || {
-        read_bounded_output(process_name, stream_name, reader);
+        read_bounded_output(process_name.clone(), pid, stream_name, reader);
+        if stream_name == "stdout" {
+            // The process's stdout is closed: it can no longer serve decisions.
+            if let Err(error) = endpoints::remove(&process_name, pid) {
+                logging::warn(&format!("Failed to withdraw endpoint of {}: {}", process_name, error));
+            }
+        }
         let _ = completed_tx.send(());
     });
     OutputReader {
@@ -286,7 +296,7 @@ where
     }
 }
 
-fn read_bounded_output<R>(process_name: String, stream_name: &'static str, mut reader: BufReader<R>)
+fn read_bounded_output<R>(process_name: String, pid: u32, stream_name: &'static str, mut reader: BufReader<R>)
 where
     R: io::Read,
 {
@@ -308,6 +318,7 @@ where
         if available.is_empty() {
             if !record.is_empty() || truncated {
                 log_output_record(&process_name, stream_name, &record, truncated);
+                observe_output_record(&process_name, pid, stream_name, &record, truncated);
             }
             break;
         }
@@ -328,9 +339,36 @@ where
                 record.pop();
             }
             log_output_record(&process_name, stream_name, &record, truncated);
+            observe_output_record(&process_name, pid, stream_name, &record, truncated);
             record.clear();
             truncated = false;
         }
+    }
+}
+
+/// Records a decision endpoint announced on a layer's stdout.
+fn observe_output_record(process_name: &str, pid: u32, stream_name: &str, record: &[u8], truncated: bool) {
+    if stream_name != "stdout" || truncated {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(record) else {
+        return;
+    };
+    if !text.starts_with(endpoints::ENDPOINT_PREFIX) {
+        return;
+    }
+    match endpoints::parse_endpoint_line(text) {
+        Some(address) => match endpoints::record(process_name, pid, address) {
+            Ok(()) => logging::info(&format!("{} decision endpoint ready at {}", process_name, address)),
+            Err(error) => logging::error(&format!(
+                "Failed to publish endpoint of {}: {}",
+                process_name, error
+            )),
+        },
+        None => logging::warn(&format!(
+            "{} announced an endpoint that is not IPv4 loopback; ignored",
+            process_name
+        )),
     }
 }
 
@@ -366,6 +404,18 @@ impl Supervisor {
     ) -> Result<(), Box<dyn Error>> {
         logging::info("Supervisor starting");
         logging::ensure_healthy()?;
+        endpoints::clear().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Cannot initialize {}: {}", endpoints::ENDPOINTS_FILE, error),
+            )
+        })?;
+        match std::env::var("AGIOS_GATE_TOKEN") {
+            Ok(token) if token.len() >= 32 => logging::info("Decision interfaces enabled"),
+            _ => logging::warn(
+                "AGIOS_GATE_TOKEN is unset or shorter than 32 bytes; layers will not serve decisions",
+            ),
+        }
 
         signals::reset_shutdown();
         signals::install_shutdown_handler()?;
@@ -385,6 +435,9 @@ impl Supervisor {
 
         logging::info("Supervisor shutting down");
         let cleanup = self.stop_all();
+        if let Err(error) = endpoints::clear() {
+            logging::error(&format!("Failed to clear {}: {}", endpoints::ENDPOINTS_FILE, error));
+        }
         match (result, cleanup) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(error),
@@ -937,8 +990,8 @@ impl Supervisor {
                     .into());
                 }
 
-                let output_readers = start_output_readers(&process_name, &mut child);
                 let pid = child.id();
+                let output_readers = start_output_readers(&process_name, pid, &mut child);
                 let handle = ProcessHandle {
                     name: process_name.clone(),
                     pid,
@@ -1663,6 +1716,7 @@ options:
         let data = vec![b'x'; MAX_OUTPUT_RECORD_BYTES * 4];
         let mut output_reader = spawn_output_reader(
             "aigosd-mesh@dio".to_string(),
+            0,
             "stdout",
             BufReader::new(std::io::Cursor::new(data)),
         );

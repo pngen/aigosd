@@ -33,6 +33,11 @@ mod platform {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     }
 
+    /// Installs the handlers explicitly, whatever the process inherited. A
+    /// parent can start the daemon with SIGINT ignored (a background job of
+    /// a shell does), and an ignored signal survives exec: installing the
+    /// handler replaces it, so Ctrl+C stops the daemon however it was
+    /// launched.
     pub fn install_shutdown_handler() -> io::Result<()> {
         unsafe {
             if signal(SIGINT, handle_signal as *const () as usize) == SIG_ERR {
@@ -73,7 +78,16 @@ mod platform {
         }
     }
 
+    /// Re-enables Ctrl+C for this process, then installs the handler. A
+    /// parent can start the daemon with Ctrl+C disabled (a new process
+    /// group, or a parent that ignores Ctrl+C itself); the process inherits
+    /// that, and its handler would never be called. Clearing it first makes
+    /// Ctrl+C stop the daemon however it was launched. It happens before any
+    /// layer is spawned, so the layers start with Ctrl+C enabled too.
     pub fn install_shutdown_handler() -> io::Result<()> {
+        if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let ok = unsafe { SetConsoleCtrlHandler(Some(handle_ctrl_event), 1) };
         if ok == 0 {
             Err(io::Error::last_os_error())

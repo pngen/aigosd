@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process;
 
 mod config;
+mod endpoints;
 mod logging;
 mod signals;
 mod supervisor;
